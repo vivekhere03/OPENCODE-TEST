@@ -180,35 +180,136 @@ jobs:
           sleep 1
           curl -s --max-time 15 -x "http://oc:${PROXY_PASS}@127.0.0.1:8888" https://www.cloudflare.com/cdn-cgi/trace | sed -n '1,8p'
 
-      - name: Open TCP tunnel
+          cat > /tmp/wsbridge.py <<'WS'
+          import asyncio
+          import base64
+          import hashlib
+          import struct
+
+          GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+          def ws_frame(data: bytes, opcode: int = 0x82) -> bytes:
+              n = len(data)
+              if n < 126:
+                  hdr = struct.pack("!BB", opcode, n)
+              elif n < 65536:
+                  hdr = struct.pack("!BBH", opcode, 126, n)
+              else:
+                  hdr = struct.pack("!BBQ", opcode, 127, n)
+              return hdr + data
+
+          async def handle_ws(cr: asyncio.StreamReader, cw: asyncio.StreamWriter):
+              try:
+                  head = await asyncio.wait_for(cr.readuntil(b"\r\n\r\n"), 15)
+              except Exception:
+                  cw.close()
+                  return
+              key = ""
+              for ln in head.split(b"\r\n")[1:]:
+                  if ln.lower().startswith(b"sec-websocket-key:"):
+                      key = ln.split(b":", 1)[1].strip().decode("latin1")
+                      break
+              if not key:
+                  cw.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                  await cw.drain()
+                  cw.close()
+                  return
+              accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+              cw.write(
+                  f"HTTP/1.1 101 Switching Protocols\r\n"
+                  f"Upgrade: websocket\r\n"
+                  f"Connection: Upgrade\r\n"
+                  f"Sec-WebSocket-Accept: {accept}\r\n\r\n".encode()
+              )
+              await cw.drain()
+              try:
+                  ur, uw = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", 8888), 10)
+              except Exception:
+                  cw.close()
+                  return
+
+              async def ws_to_tcp():
+                  try:
+                      while True:
+                          b1, b2 = await cr.readexactly(2)
+                          op = b1 & 0x0F
+                          masked = bool(b2 & 0x80)
+                          ln = b2 & 0x7F
+                          if ln == 126:
+                              (ln,) = struct.unpack("!H", await cr.readexactly(2))
+                          elif ln == 127:
+                              (ln,) = struct.unpack("!Q", await cr.readexactly(8))
+                          mask = await cr.readexactly(4) if masked else b""
+                          payload = bytearray(await cr.readexactly(ln))
+                          if masked:
+                              for i in range(ln):
+                                  payload[i] ^= mask[i & 3]
+                          if op == 8:
+                              break
+                          if op == 9:
+                              cw.write(ws_frame(bytes(payload), 0x8A))
+                              await cw.drain()
+                              continue
+                          if op in (0, 1, 2):
+                              uw.write(bytes(payload))
+                              await uw.drain()
+                  except Exception:
+                      pass
+                  finally:
+                      try:
+                          uw.close()
+                      except Exception:
+                          pass
+
+              async def tcp_to_ws():
+                  try:
+                      while True:
+                          data = await ur.read(32768)
+                          if not data:
+                              break
+                          cw.write(ws_frame(data, 0x82))
+                          await cw.drain()
+                  except Exception:
+                      pass
+                  finally:
+                      try:
+                          cw.write(ws_frame(b"", 0x88))
+                          await cw.drain()
+                      except Exception:
+                          pass
+                      try:
+                          cw.close()
+                      except Exception:
+                          pass
+
+              await asyncio.gather(ws_to_tcp(), tcp_to_ws())
+
+          async def main():
+              srv = await asyncio.start_server(handle_ws, "127.0.0.1", 8889, limit=1 << 20)
+              async with srv:
+                  await srv.serve_forever()
+
+          asyncio.run(main())
+          WS
+          nohup python3 /tmp/wsbridge.py > /tmp/wsbridge.log 2>&1 &
+
+      - name: Open tunnel
         id: tunnel
         run: |
           set -u
-          PORT=""
-          HOST=serveo.net
-          nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-            -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes \
-            -p 443 -R 0:127.0.0.1:8888 serveo.net > /tmp/serveo.log 2>&1 &
-          for i in $(seq 1 25); do
-            PORT=$(grep -oE 'serveo\.net:[0-9]+' /tmp/serveo.log | head -1 | cut -d: -f2 || true)
-            [ -n "$PORT" ] && break
+          curl -fsSL -o /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /tmp/cloudflared
+          nohup /tmp/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8889 > /tmp/cf.log 2>&1 &
+          HOST=""
+          for i in $(seq 1 30); do
+            HOST=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | grep -v 'api\.trycloudflare\.com' | head -1 | sed 's|https://||' || true)
+            [ -n "$HOST" ] && break
             sleep 1
           done
-          if [ -z "${PORT:-}" ]; then
-            HOST=bore.pub
-            curl -fsSL -o /tmp/bore.tgz https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-unknown-linux-musl.tar.gz
-            tar -xzf /tmp/bore.tgz -C /tmp
-            nohup /tmp/bore local 8888 --to bore.pub > /tmp/bore.log 2>&1 &
-            for i in $(seq 1 25); do
-              PORT=$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore.log | head -1 | cut -d: -f2 || true)
-              [ -n "$PORT" ] && break
-              sleep 1
-            done
-          fi
-          if [ -z "${PORT:-}" ]; then
+          PORT=443
+          if [ -z "${HOST:-}" ]; then
             echo "no tunnel came up"
-            echo "--- bore"; cat /tmp/bore.log 2>/dev/null || true
-            echo "--- serveo"; cat /tmp/serveo.log 2>/dev/null || true
+            cat /tmp/cf.log 2>/dev/null || true
             exit 1
           fi
           echo "host=$HOST" >> "$GITHUB_OUTPUT"
