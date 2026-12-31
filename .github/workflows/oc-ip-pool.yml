@@ -1,0 +1,226 @@
+name: oc-ip-pool
+
+# Each run boots an authenticated HTTP CONNECT proxy on the runner and exposes it
+# through a raw TCP tunnel (bore, fallback serveo over 443). The runner IP becomes
+# one rotating exit for the opencode-infinite plugin on your PC.
+#
+# Setup:
+#  1. Repo secret  OC_POOL_KEY  = any long random string (same value passed to pool.mjs --key)
+#  2. This file at .github/workflows/oc-ip-pool.yml on the default branch (public repo = free minutes)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Pool client tag"
+        required: true
+        type: string
+      issue:
+        description: "Issue number that receives the endpoint comment"
+        required: true
+        type: string
+      ttl:
+        description: "Seconds to keep the tunnel alive"
+        required: false
+        default: "1800"
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  tunnel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - name: Start authenticated CONNECT proxy
+        env:
+          PROXY_USER: oc
+          PROXY_PASS: ${{ secrets.OC_POOL_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PROXY_PASS" ]; then
+            echo "missing repo secret OC_POOL_KEY"; exit 1
+          fi
+          cat > /tmp/proxy.py <<'PY'
+          import asyncio
+          import base64
+          import sys
+          import urllib.parse
+
+          PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8888
+          PASS = sys.argv[2] if len(sys.argv) > 2 else ""
+          USER = "oc"
+
+
+          async def pipe(reader, writer):
+              try:
+                  while True:
+                      data = await reader.read(65536)
+                      if not data:
+                          break
+                      writer.write(data)
+                      await writer.drain()
+              except Exception:
+                  pass
+              try:
+                  writer.write_eof()
+              except Exception:
+                  pass
+
+
+          async def deny(writer):
+              writer.write(
+                  b"HTTP/1.1 407 Proxy Authentication Required\r\n"
+                  b"Proxy-Authenticate: Basic realm=\"oc\"\r\n"
+                  b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+              )
+              await writer.drain()
+
+
+          async def handle(cr, cw):
+              try:
+                  head = await asyncio.wait_for(cr.readuntil(b"\r\n\r\n"), 20)
+              except Exception:
+                  cw.close()
+                  return
+              lines = head.split(b"\r\n")
+              if not lines:
+                  cw.close()
+                  return
+              parts = lines[0].decode("latin1").split(" ")
+              if len(parts) < 3:
+                  cw.close()
+                  return
+              method, target, ver = parts[0], parts[1], parts[2]
+              hdrs = {}
+              for ln in lines[1:]:
+                  if b":" in ln:
+                      k, v = ln.split(b":", 1)
+                      hdrs[k.strip().lower().decode("latin1")] = v.strip().decode("latin1")
+
+              if PASS:
+                  want = "Basic " + base64.b64encode(f"{USER}:{PASS}".encode()).decode()
+                  if hdrs.get("proxy-authorization") != want:
+                      await deny(cw)
+                      cw.close()
+                      return
+
+              if method.upper() == "CONNECT":
+                  if target.startswith("["):
+                      host, _, rest = target[1:].partition("]")
+                      port = int((rest.lstrip(":") or "443"))
+                  else:
+                      host, _, p = target.rpartition(":")
+                      host = host or target
+                      port = int(p or "443")
+                  try:
+                      ur, uw = await asyncio.wait_for(asyncio.open_connection(host, port), 15)
+                  except Exception:
+                      cw.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                      await cw.drain()
+                      cw.close()
+                      return
+                  cw.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                  await cw.drain()
+                  await asyncio.gather(pipe(cr, uw), pipe(ur, cw))
+                  try:
+                      uw.close()
+                      cw.close()
+                  except Exception:
+                      pass
+                  return
+
+              u = urllib.parse.urlsplit(target)
+              if not u.hostname:
+                  cw.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                  await cw.drain()
+                  cw.close()
+                  return
+              host, port = u.hostname, (u.port or 80)
+              path = u.path or "/"
+              if u.query:
+                  path += "?" + u.query
+              try:
+                  ur, uw = await asyncio.wait_for(asyncio.open_connection(host, port), 15)
+              except Exception:
+                  cw.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                  await cw.drain()
+                  cw.close()
+                  return
+              out = [f"{method} {path} {ver}"]
+              for ln in lines[1:]:
+                  if not ln:
+                      continue
+                  k = ln.split(b":", 1)[0].strip().lower()
+                  if k in (b"proxy-authorization", b"proxy-connection"):
+                      continue
+                  out.append(ln.decode("latin1"))
+              uw.write(("\r\n".join(out) + "\r\n\r\n").encode("latin1"))
+              await uw.drain()
+              await asyncio.gather(pipe(cr, uw), pipe(ur, cw))
+              try:
+                  uw.close()
+                  cw.close()
+              except Exception:
+                  pass
+
+
+          async def main():
+              server = await asyncio.start_server(handle, "0.0.0.0", PORT, limit=1 << 20)
+              print(f"proxy listening on 0.0.0.0:{PORT}", flush=True)
+              async with server:
+                  await server.serve_forever()
+
+
+          asyncio.run(main())
+          PY
+          nohup python3 /tmp/proxy.py 8888 "$PROXY_PASS" > /tmp/proxy.log 2>&1 &
+          sleep 1
+          curl -s --max-time 15 -x "http://oc:${PROXY_PASS}@127.0.0.1:8888" https://www.cloudflare.com/cdn-cgi/trace | sed -n '1,8p'
+
+      - name: Open TCP tunnel
+        id: tunnel
+        run: |
+          set -u
+          curl -fsSL -o /tmp/bore.tgz https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-unknown-linux-musl.tar.gz
+          tar -xzf /tmp/bore.tgz -C /tmp
+          nohup /tmp/bore local 8888 --to bore.pub > /tmp/bore.log 2>&1 &
+          PORT=""
+          for i in $(seq 1 25); do
+            PORT=$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore.log | head -1 | cut -d: -f2 || true)
+            [ -n "$PORT" ] && break
+            sleep 1
+          done
+          HOST=bore.pub
+          if [ -z "${PORT:-}" ]; then
+            nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes \
+              -p 443 -R 0:127.0.0.1:8888 serveo.net > /tmp/serveo.log 2>&1 &
+            for i in $(seq 1 25); do
+              PORT=$(grep -oE 'serveo\.net:[0-9]+' /tmp/serveo.log | head -1 | cut -d: -f2 || true)
+              [ -n "$PORT" ] && break
+              sleep 1
+            done
+            HOST=serveo.net
+          fi
+          if [ -z "${PORT:-}" ]; then
+            echo "no tunnel came up"
+            echo "--- bore"; cat /tmp/bore.log 2>/dev/null || true
+            echo "--- serveo"; cat /tmp/serveo.log 2>/dev/null || true
+            exit 1
+          fi
+          echo "host=$HOST" >> "$GITHUB_OUTPUT"
+          echo "port=$PORT" >> "$GITHUB_OUTPUT"
+          echo "tunnel up: $HOST:$PORT"
+
+      - name: Announce endpoint
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue comment "${{ github.event.inputs.issue }}" --repo "${{ github.repository }}" \
+            --body "OCPOOL_UP tag=${{ github.event.inputs.tag }} run=${{ github.run_id }} host=${{ steps.tunnel.outputs.host }} port=${{ steps.tunnel.outputs.port }}"
+
+      - name: Keep alive
+        run: sleep "${{ github.event.inputs.ttl }}"
